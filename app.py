@@ -352,10 +352,28 @@ def find_option_markers(text, letter):
     )
     return list(re.finditer(pat, text))
 
+# 🌟 清理詳解末端可能附帶的分隔線與下一章/單元標題（如 ===、___、Chapter 12...、12.10 ... (共 11 題)）
+def strip_trailing_section_headers(text):
+    if not text:
+        return ""
+    s = text.strip()
+    # 若出現獨立行的長分隔線（====、____、----、────），連同其後的章節標題一併截除
+    s = re.sub(r'\n[ \t]*[=＝_＿\-─═]{5,}[ \t]*(?:\n[\s\S]*)?$', '', s).strip()
+    # 若無分隔線，也逐行剝除末端殘留的章節或單元標題
+    trailing_header_pat = r'(?:\n[ \t]*)+(?:Chapter\s*\d+[^\n]*|第\s*\d+\s*章[^\n]*|[一二三四五六七八九十]+[、.]\s*[^\n]*|\d+\.\d+\s+[^\n]*(?:共\s*\d+\s*題|\))[^\n]*|[=＝_＿\-─═]{5,}[ \t]*)$'
+    while True:
+        new_s = re.sub(trailing_header_pat, '', s, flags=re.IGNORECASE).strip()
+        if new_s == s:
+            break
+        s = new_s
+    return s
+
+# 🌟 單題專用深度剖析器（全面支援 [8.3-Q10]、[12.10-Q1]、跨單元保留、考古出處與詳解整合）
 def parse_single_question_block(b):
     if not b or len(b.strip()) < 10:
         return None
 
+    # 1. 抓取答案
     ans = ""
     ans_patterns = [
         r'【\s*(?:正確答案|參考答案|答案|解答|正解|Ans|Key)\s*】\s*[:：\s]*[\(（]?([A-Ea-e])[\)）]?',
@@ -367,33 +385,55 @@ def parse_single_question_block(b):
             ans = m.group(1).upper()
             break
 
-    tag_matches = list(re.finditer(r'(?:^[ \t]*[oO○◦•●\-\*]?\s*)?(【(?:跨章節|跨單元|出處)[^】]*】[^\n]*)', b, re.MULTILINE))
-    tags_text = [clean_file_artifacts(tm.group(1).strip()) for tm in tag_matches]
-
+    # 2. 抓取詳解主文
     exp = ""
+    m_exp = None
     exp_patterns = [
-        r'【\s*(?:(?:中文)?(?:解析|簡析|詳解|說明)|Explanation)\s*】\s*[:：\s]*([\s\S]*)$',
-        r'(?:(?:中文)?(?:簡析|解析|詳解|說明)|Explanation)\s*[:：\s]*([\s\S]*)$'
+        r'(?:^|[\n\s])[ \t]*[oO○◦•●▪▫\-\*]?\s*【\s*(?:(?:中文)?(?:解析|簡析|詳解|說明)|Explanation)\s*】\s*[:：\s]*([\s\S]*)$',
+        r'(?:^|\n)[ \t]*[oO○◦•●▪▫\-\*]?\s*(?:(?:中文)?(?:簡析|解析|詳解|說明)|Explanation)\s*[:：]\s*([\s\S]*)$',
+        r'(?:(?:中文)?(?:簡析|解析|詳解|說明)|Explanation)\s*[:：]\s*([\s\S]*)$'
     ]
     for ep in exp_patterns:
         m = re.search(ep, b, re.IGNORECASE)
         if m:
-            exp = clean_file_artifacts(m.group(1).strip())
-            exp = re.sub(r'(?:\n\s*)*(?:第\s*\d+\s*章|[一二三四五六七八九十]+[、.]\s*)[^\n]*$', '', exp).strip()
+            exp = strip_trailing_section_headers(clean_file_artifacts(m.group(1).strip()))
+            m_exp = m
             break
+
+    # 3. 抓取中繼補充標籤（【跨章節】、跨單元保留：...、考古出處：...），僅於詳解前搜尋避免誤抓內文
+    meta_scope = b[:m_exp.start()] if m_exp else b
+    tags_text = []
+    # 3a. 括號型標籤（如【跨章節】第 3 章）
+    for tm in re.finditer(r'(?:^[ \t]*[oO○◦•●\-\*]?\s*)?(【(?:跨章節|跨單元|跨單元保留|考古出處|出處)[^】]*】[^\n]*)', meta_scope, re.MULTILINE):
+        val = clean_file_artifacts(tm.group(1).strip())
+        if val and val not in tags_text:
+            tags_text.append(val)
+    # 3b. 冒號型標籤（如 跨單元保留：...、考古出處：M116-2 #43，支援跨行）
+    colon_tag_pat = (
+        r'(?:^|\n)[ \t]*[oO○◦•●\-\*]?\s*'
+        r'((?:跨單元保留|跨單元|跨章節|考古出處|出處)\s*[:：][\s\S]*?)'
+        r'(?=(?:\n[ \t]*[oO○◦•●\-\*]?\s*(?:【|(?:跨單元保留|跨單元|跨章節|考古出處|出處|答案|解答|參考答案)\s*[:：])|\n[ \t]*[=＝_＿\-─═]{5,}|$))'
+    )
+    for tm in re.finditer(colon_tag_pat, meta_scope):
+        val = strip_trailing_section_headers(clean_file_artifacts(tm.group(1).strip()))
+        if val and val not in tags_text:
+            tags_text.append(val)
 
     if tags_text:
         all_tags = "\n".join(tags_text)
         exp = f"{all_tags}\n\n{exp}" if exp else all_tags
 
+    # 4. 截除答案、標籤與解析區塊，保留題幹與選項主體
     end_markers = [
-        r'【\s*(?:正確答案|參考答案|答案|解答|正解|Ans|Key|解析|簡析|詳解|跨章節|跨單元)\s*】',
-        r'(?:Correct\s*Answer|Answer|參考答案|解答|答案|正解|解析|簡析|詳解)\s*[:：]'
+        r'【\s*(?:正確答案|參考答案|答案|解答|正解|Ans|Key|解析|簡析|詳解|跨章節|跨單元|跨單元保留|考古出處)\s*】',
+        r'(?:Correct\s*Answer|Answer|參考答案|解答|答案|正解|解析|簡析|詳解)\s*[:：]',
+        r'(?:^|\n)[ \t]*[oO○◦•●\-\*]?\s*(?:跨單元保留|跨單元|跨章節|考古出處|出處)\s*[:：]'
     ]
     all_end_pos = [m.start() for pat in end_markers for m in re.finditer(pat, b)]
     pos_end = min(all_end_pos) if all_end_pos else len(b)
     q_opts_part = b[:pos_end].strip()
 
+    # 5. 尋找選項 A~E
     A_matches = find_option_markers(q_opts_part, 'A')
     B_matches = find_option_markers(q_opts_part, 'B')
     C_matches = find_option_markers(q_opts_part, 'C')
@@ -424,7 +464,14 @@ def parse_single_question_block(b):
     if not chosen_A or not chosen_B or not chosen_C:
         return None
 
+    # 6. 提取並清理題幹（保留 [8.3-Q10]、[12.10-Q1]、【M108-5】等出處編號）
     stem = q_opts_part[:chosen_A.start()].strip()
+    # 移除開頭可能夾帶的分隔線與章節標題
+    stem = re.sub(r'^(?:\s*[=＝_＿\-─═]{5,}[ \t]*\n+)+', '', stem).strip()
+    stem = re.sub(r'^\s*Chapter\s*\d+[^\n]+\n+\s*', '', stem, flags=re.IGNORECASE).strip()
+    stem = re.sub(r'^(?:\s*[=＝_＿\-─═]{5,}[ \t]*\n+)+', '', stem).strip()
+    stem = re.sub(r'^\s*\d+\.\d+\s+[^\n]*共\s*\d+\s*題[^\n]*\n+\s*', '', stem).strip()
+    stem = re.sub(r'^(?:\s*[=＝_＿\-─═]{5,}[ \t]*\n+)+', '', stem).strip()
     stem = re.sub(r'^\s*[一二三四五六七八九十]+[、.\s]+[^\n]+\n+\s*', '', stem).strip()
     stem = re.sub(r'^\s*第\s*\d+\s*章[^\n]+\n+\s*', '', stem).strip()
     stem = re.sub(r'^[ \t]*[oO○◦•●▪▫\-\*]\s*', '', stem)
@@ -463,7 +510,14 @@ def parse_single_question_block(b):
         "explanation": exp
     }
 
+# 🌟 當區塊內仍包含多組 (A)(B)(C)(D) 時自動拆分（同時保護詳解內討論選項時不被誤拆）
 def split_block_by_option_cycles(block):
+    exp_m = re.search(
+        r'(?:【\s*(?:(?:中文)?(?:解析|簡析|詳解|說明)|Explanation)\s*】|(?:^|\n)[ \t]*[oO○◦•●\-\*]?\s*(?:(?:中文)?(?:簡析|解析|詳解|說明)|Explanation)\s*[:：])',
+        block,
+        re.IGNORECASE
+    )
+
     A_matches = find_option_markers(block, 'A')
     B_matches = find_option_markers(block, 'B')
     C_matches = find_option_markers(block, 'C')
@@ -501,11 +555,22 @@ def split_block_by_option_cycles(block):
     for idx in range(len(cycles) - 1):
         curr_last_opt = cycles[idx][1]
         next_A = cycles[idx + 1][0]
+        next_last_opt = cycles[idx + 1][1]
+
+        # 若第二組 (A)(B)(C) 位於詳解之後且後方沒有新答案標記，視為詳解內文討論選項，不拆分
+        if exp_m and next_A.start() > exp_m.start():
+            tail_after_next = block[next_last_opt.end():]
+            if not re.search(r'(?:Correct\s*Answer|Answer|參考答案|解答|答案|正解|【\s*(?:正確答案|參考答案|答案|解答|正解)\s*】)', tail_after_next, re.IGNORECASE):
+                continue
+
         between = block[curr_last_opt.end() : next_A.start()]
         
         lines = between.split('\n')
         if len(lines) >= 2:
-            non_empty_indices = [i for i, l in enumerate(lines) if l.strip() and not re.match(r'^[oO○◦•●\-\*\s]*(?:參考答案|答案|解答|正解|【答案】|【解答】)', l.strip())]
+            non_empty_indices = [
+                i for i, l in enumerate(lines)
+                if l.strip() and not re.match(r'^[oO○◦•●\-\*\s]*(?:參考答案|答案|解答|正解|【答案】|【解答】|跨單元|考古出處|詳解|解析)', l.strip())
+            ]
             if non_empty_indices:
                 stem_line_idx = non_empty_indices[-1]
                 offset = sum(len(l) + 1 for l in lines[:stem_line_idx])
@@ -523,35 +588,44 @@ def split_block_by_option_cycles(block):
     sub_blocks.append(block[prev_cut:].strip())
     return [sb for sb in sub_blocks if sb]
 
+# 🌟 三層防漏全文切題引擎（支援 [8.3-Q10]、[12.10-Q1]、跨單元保留、考古出處與所有既有題型）
 def parse_questions_locally(raw_text):
     if not raw_text or not raw_text.strip():
         return []
 
     text = raw_text.replace('\r\n', '\n').replace('\r', '\n')
 
+    # 第一層：若答案後方未緊接「跨單元保留 / 考古出處 / 詳解 / 解析」，自動在答案後插入切題標記
     ans_end_split_pattern = (
         r'((?:【\s*(?:正確答案|參考答案|答案|解答|正解|Ans|Key)\s*】|(?:Correct\s*Answer|Answer|參考答案|解答|答案|正解|Ans|Key))\s*[:：\s]*[\(（]?[A-Ea-e][\)）]?'
         r'(?:\s*\b(?:PDF\s*\+\s*\d+|PDF|JPG|PNG|Pdf)\b)?'
         r'(?:\s*[A-Za-z0-9]+_\s*[^\n\(\)（），。！？\?]*?(?:\.\.\.+|…+))?)'
-        r'(?=\s*(?:\n|$|\d|\bQuestion|第\s*\d|題目|【|[^\s\n解析詳解簡析說明]))'
+        r'(?=\s*(?:\n|$|\d|\bQuestion|第\s*\d|題目|【|\[|[^\s\n解析詳解簡析說明]))'
     )
     
     def insert_split_after_ans(match):
         full_str = match.string
         end_idx = match.end()
         rest = full_str[end_idx:].lstrip()
-        if re.match(r'^(?:[oO○◦•●▪▫\-\*]\s*)?(?:【\s*(?:(?:中文)?(?:解析|簡析|詳解|說明)|跨章節|跨單元|出處)|(?:(?:中文)?(?:解析|簡析|詳解|說明)|Explanation)\s*[:：])', rest, re.IGNORECASE):
+        if re.match(
+            r'^(?:[oO○◦•●▪▫\-\*]\s*)?(?:【\s*(?:(?:中文)?(?:解析|簡析|詳解|說明)|跨章節|跨單元|跨單元保留|考古出處|出處)|(?:(?:中文)?(?:解析|簡析|詳解|說明)|跨單元保留|跨單元|跨章節|考古出處|出處|Explanation)\s*[:：])',
+            rest,
+            re.IGNORECASE
+        ):
             return match.group(0)
         return match.group(0) + "\n<Q_SPLIT>\n"
 
     text = re.sub(ans_end_split_pattern, insert_split_after_ans, text, flags=re.IGNORECASE)
 
+    # 第二層：在所有明確題號前插入 "<Q_SPLIT>"（新增 [8.3-Q10]、[12.10-Q1] 匹配，保護 [14C]/[32P]）
     q_start_regex = (
         r'(?:'
-        r'(?:^|\n)\s*第\s*\d+\s*題(?:\s*\n*\s*題目\s*[:：])?'
+        r'\[(?:[A-Za-z0-9.]+[-_])?[Qq]\s*\d+\]'
+        r'|(?:^|\n)\s*\[[A-Za-z]\d+[-_]\d+\]\s+'
+        r'|(?:^|\n)\s*第\s*\d+\s*題(?:\s*\n*\s*題目\s*[:：])?'
         r'|(?:^|\n)\s*題目\s*[\(（][^\n\)]*第?\s*\d+\s*題[\)）]'
         r'|(?:^|\n)\s*題目\s*[:：]'
-        r'|(?:[oO○◦•●\-\*]\s*)?【(?!答案|解答|正解|解析|簡析|說明|跨章節|跨單元|出處|正確答案|參考答案|中文解析)[A-Za-z0-9\-_]{2,}】'
+        r'|(?:[oO○◦•●\-\*]\s*)?【(?!答案|解答|正解|解析|簡析|說明|跨章節|跨單元|跨單元保留|考古出處|出處|正確答案|參考答案|中文解析)[A-Za-z0-9\-_]{2,}】'
         r'|(?:Question|question)\s*\d+'
         r'|(?:^|\n)\s*(?:[Qq]\s*)?\d+(?:[-_.]\d+)?\s*(?:[.、:\)）]|(?=\s*【))'
         r'|(?<=[\n\r。！？；!?;」』\)）])\s*(?:第\s*\d+\s*題|[Qq]\s*\d+|\b\d+(?:[-_]\d+)?\s*[.、:\)）]\s*(?=[^\d\s]))'
@@ -570,6 +644,7 @@ def parse_questions_locally(raw_text):
 
     raw_blocks = [b.strip() for b in text.split("<Q_SPLIT>") if len(b.strip()) > 10]
 
+    # 第三層：若區塊內仍有多組 (A)(B)(C)(D)，自動依選項週期拆分
     final_blocks = []
     for rb in raw_blocks:
         final_blocks.extend(split_block_by_option_cycles(rb))
@@ -676,10 +751,6 @@ def call_gemini_text_fallback(prompt, api_key):
 
 # ================= 🌟 智慧雙語快取與按需翻譯核心引擎 =================
 def get_question_lang_state(q, pref_mode="orig"):
-    """
-    計算單題目前的實際顯示語言、題幹、選項，以及目標切換語言是否已有雲端快取。
-    絕不自動呼叫 API，確保 0 延遲。
-    """
     qid = q['id']
     orig_text = q.get('text', '')
     orig_opts = get_question_options(q)
@@ -688,7 +759,6 @@ def get_question_lang_state(q, pref_mode="orig"):
     has_en_cache = (orig_lang == "en") or bool(q.get('text_en') and str(q['text_en']).strip())
     has_zh_cache = (orig_lang == "zh") or bool(q.get('text_zh') and str(q['text_zh']).strip())
 
-    # 決定欲顯示的語言
     override_lang = st.session_state.exam_lang_overrides.get(qid, None)
     if override_lang:
         desired_lang = override_lang
@@ -699,7 +769,6 @@ def get_question_lang_state(q, pref_mode="orig"):
     else:
         desired_lang = orig_lang
 
-    # 取出該語言對應的文字與選項（若無快取則退回原文）
     if desired_lang == orig_lang:
         disp_text, disp_opts, actual_lang = orig_text, orig_opts, orig_lang
     elif desired_lang == "en" and has_en_cache:
@@ -723,9 +792,6 @@ def get_question_lang_state(q, pref_mode="orig"):
     return disp_text, disp_opts, actual_lang, target_flip_lang, target_is_cached
 
 def translate_question_on_demand(q, target_lang, api_key):
-    """
-    僅在點擊翻譯按鈕且無快取時呼叫一次 Gemini，並永久存入 Turso 資料庫。
-    """
     orig_text = q.get('text', '')
     orig_opts = get_question_options(q)
     clean_orig_opts = [strip_option_prefix(o) for o in orig_opts]
@@ -764,9 +830,6 @@ def translate_question_on_demand(q, target_lang, api_key):
     return True, None
 
 def render_lang_toggle_button(q, key_prefix, pref_mode="orig"):
-    """
-    渲染單題語言切換按鈕：清楚標示「免API快取秒切」或「點擊才AI翻譯」
-    """
     qid = q['id']
     _, _, actual_lang, target_flip, target_is_cached = get_question_lang_state(q, pref_mode)
 
@@ -1446,7 +1509,6 @@ with tab_review:
                                     opt2_val = new_q_options[1] if len(new_q_options) > 1 else ""
                                     opt3_val = new_q_options[2] if len(new_q_options) > 2 else ""
                                     opt4_val = new_q_options[3] if len(new_q_options) > 3 else ""
-                                    # 當原文被修改時，清空舊翻譯快取以確保雙語同步
                                     c.execute("""
                                         UPDATE questions 
                                         SET text=?, opt1=?, opt2=?, opt3=?, opt4=?, options=?, answer=?, explanation=?, explanation_image=?, question_image=?, text_en='', options_en='', text_zh='', options_zh='' 
